@@ -66,3 +66,13 @@ staticfiles/
 
 # Flask stuff:
 instance/
+
+# .env in any project
+.env
+.venv
+venv/
+ENV/
+env/
+venv.bak/
+venv.bak/
+
