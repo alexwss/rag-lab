@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RAG Chat</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f7f4ee;
+        --panel: #ffffff;
+        --ink: #1d252c;
+        --muted: #61707f;
+        --line: #d7ddd8;
+        --accent: #166b5c;
+        --accent-strong: #0d4f43;
+        --user: #e8f2ee;
+        --assistant: #f1f5f8;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--ink);
+      }
+
+      .shell {
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+        width: min(960px, 100%);
+        min-height: 100vh;
+        margin: 0 auto;
+        background: var(--panel);
+        border-left: 1px solid var(--line);
+        border-right: 1px solid var(--line);
+      }
+
+      header {
+        padding: 20px clamp(16px, 4vw, 32px);
+        border-bottom: 1px solid var(--line);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.25rem;
+        font-weight: 700;
+      }
+
+      .subtitle {
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 0.92rem;
+      }
+
+      #messages {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 22px clamp(16px, 4vw, 32px);
+        overflow-y: auto;
+      }
+
+      .message {
+        width: min(760px, 100%);
+        padding: 14px 16px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+      }
+
+      .message.user {
+        align-self: flex-end;
+        background: var(--user);
+      }
+
+      .message.assistant {
+        align-self: flex-start;
+        background: var(--assistant);
+      }
+
+      .sources {
+        margin-top: 12px;
+        color: var(--muted);
+        font-size: 0.85rem;
+        white-space: normal;
+      }
+
+      form {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 10px;
+        padding: 16px clamp(16px, 4vw, 32px) 22px;
+        border-top: 1px solid var(--line);
+        background: #fbfaf7;
+      }
+
+      textarea {
+        min-height: 52px;
+        max-height: 160px;
+        resize: vertical;
+        padding: 13px 14px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--ink);
+        font: inherit;
+      }
+
+      textarea:focus {
+        outline: 2px solid rgba(22, 107, 92, 0.24);
+        border-color: var(--accent);
+      }
+
+      button {
+        height: 52px;
+        padding: 0 20px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: white;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      button:hover {
+        background: var(--accent-strong);
+      }
+
+      button:disabled {
+        cursor: wait;
+        opacity: 0.65;
+      }
+
+      @media (max-width: 640px) {
+        form {
+          grid-template-columns: 1fr;
+        }
+
+        button {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <header>
+        <h1>RAG Chat</h1>
+        <div class="subtitle">Ask questions about ingested energy bill documents.</div>
+      </header>
+
+      <section id="messages" aria-live="polite">
+        <div class="message assistant">Hi. Ask me something about the documents already ingested into the RAG database.</div>
+      </section>
+
+      <form id="chat-form">
+        <textarea id="message" name="message" placeholder="Type your question..." required></textarea>
+        <button id="send" type="submit">Send</button>
+      </form>
+    </main>
+
+    <script>
+      const form = document.querySelector("#chat-form");
+      const input = document.querySelector("#message");
+      const send = document.querySelector("#send");
+      const messages = document.querySelector("#messages");
+
+      function appendMessage(role, text, sources = []) {
+        const node = document.createElement("div");
+        node.className = `message ${role}`;
+        node.textContent = text;
+
+        if (sources.length > 0) {
+          const sourceNode = document.createElement("div");
+          sourceNode.className = "sources";
+          sourceNode.textContent = `Sources: ${sources.map((source) => `#${source.id}`).join(", ")}`;
+          node.appendChild(sourceNode);
+        }
+
+        messages.appendChild(node);
+        messages.scrollTop = messages.scrollHeight;
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+
+        const text = input.value.trim();
+        if (!text) return;
+
+        appendMessage("user", text);
+        input.value = "";
+        send.disabled = true;
+        send.textContent = "Sending";
+
+        try {
+          const response = await fetch("/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: text })
+          });
+
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(data.detail || "Request failed");
+          }
+
+          appendMessage("assistant", data.answer, data.sources || []);
+        } catch (error) {
+          appendMessage("assistant", `Error: ${error.message}`);
+        } finally {
+          send.disabled = false;
+          send.textContent = "Send";
+          input.focus();
+        }
+      });
+    </script>
+  </body>
+</html>

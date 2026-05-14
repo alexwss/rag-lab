@@ -3,17 +3,18 @@
 RAG Ingestion App
 
 This application ingests PDF files from a specified folder, extracts text content,
-generates embeddings using OpenAI's API, and stores them in a PostgreSQL database
-with pgvector support.
+generates embeddings using an OpenAI-compatible API, and stores them in a
+PostgreSQL database with pgvector support.
 """
 
 import os
 import sys
 import argparse
+import re
 from pathlib import Path
 from typing import List
 
-import openai
+from openai import OpenAI
 from PyPDF2 import PdfReader
 import psycopg2
 from pgvector.psycopg2 import register_vector
@@ -31,13 +32,85 @@ DB_CONFIG = {
     'database': os.getenv('DB_NAME', 'ragdb')
 }
 
-# OpenAI configuration
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
-if not OPENAI_API_KEY:
-    print("Error: OPENAI_API_KEY environment variable not set")
-    sys.exit(1)
+# Embedding configuration. Defaults target LM Studio's OpenAI-compatible server.
+EMBEDDING_BASE_URL = os.getenv('EMBEDDING_BASE_URL', 'http://localhost:1234/v1')
+EMBEDDING_API_KEY = os.getenv('EMBEDDING_API_KEY', 'lm-studio')
+EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'text-embedding-nomic-embed-text-v1')
+EMBEDDING_MAX_CHARS = int(os.getenv('EMBEDDING_MAX_CHARS', '12000'))
 
-openai.api_key = OPENAI_API_KEY
+embedding_client = OpenAI(base_url=EMBEDDING_BASE_URL, api_key=EMBEDDING_API_KEY)
+
+
+class EmbeddingDimensionMismatch(ValueError):
+    pass
+
+
+def get_embedding_column_dimensions(conn) -> int | None:
+    """Return fixed pgvector dimensions for documents.embedding, or None if unconstrained."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT format_type(a.atttypid, a.atttypmod)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relname = 'documents'
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+              AND n.nspname = ANY (current_schemas(false))
+            ORDER BY array_position(current_schemas(false), n.nspname)
+            LIMIT 1
+            """
+        )
+        row = cur.fetchone()
+
+    if not row:
+        return None
+
+    match = re.fullmatch(r"vector\((\d+)\)", row[0])
+    return int(match.group(1)) if match else None
+
+
+def get_existing_embedding_dimensions(conn) -> list[int]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT vector_dims(embedding)
+            FROM documents
+            WHERE embedding IS NOT NULL
+            ORDER BY 1
+            """
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def validate_embedding_dimensions(conn, embedding: List[float]) -> None:
+    expected_dimensions = get_embedding_column_dimensions(conn)
+    actual_dimensions = len(embedding)
+
+    if expected_dimensions is not None and expected_dimensions != actual_dimensions:
+        raise EmbeddingDimensionMismatch(
+            "Embedding dimension mismatch: "
+            f"model '{EMBEDDING_MODEL}' returned {actual_dimensions} dimensions, "
+            f"but documents.embedding expects {expected_dimensions}. "
+            "Use the same embedding model that populated the table, or clear/recreate "
+            f"the table for {actual_dimensions}-dimension embeddings and re-ingest."
+        )
+
+    existing_dimensions = get_existing_embedding_dimensions(conn)
+    if existing_dimensions and existing_dimensions != [actual_dimensions]:
+        existing = ", ".join(str(dimensions) for dimensions in existing_dimensions)
+        raise EmbeddingDimensionMismatch(
+            "Embedding dimension mismatch: "
+            f"model '{EMBEDDING_MODEL}' returned {actual_dimensions} dimensions, "
+            f"but existing documents contain {existing}-dimension embeddings. "
+            "Use the same embedding model that populated the table, or clear/recreate "
+            f"the table and index for {actual_dimensions}-dimension embeddings and re-ingest."
+        )
+
+
+def is_pgvector_dimension_error(error: Exception) -> bool:
+    return "expected" in str(error) and "dimensions" in str(error)
 
 def extract_text_from_pdf(pdf_path: Path) -> str:
     """Extract text content from a PDF file."""
@@ -52,17 +125,15 @@ def extract_text_from_pdf(pdf_path: Path) -> str:
         return ""
 
 def generate_embedding(text: str) -> List[float]:
-    """Generate embedding for text using OpenAI."""
-    # Truncate text if too long (approximate token limit for text-embedding-ada-002)
-    max_chars = 32000  # Roughly 8191 tokens
-    if len(text) > max_chars:
-        text = text[:max_chars]
-        print(f"Warning: Text truncated to {max_chars} characters")
+    """Generate embedding for text using the configured embedding endpoint."""
+    if len(text) > EMBEDDING_MAX_CHARS:
+        text = text[:EMBEDDING_MAX_CHARS]
+        print(f"Warning: Text truncated to {EMBEDDING_MAX_CHARS} characters")
 
     try:
-        response = openai.embeddings.create(
+        response = embedding_client.embeddings.create(
             input=text,
-            model="text-embedding-ada-002"
+            model=EMBEDDING_MODEL
         )
         return response.data[0].embedding
     except Exception as e:
@@ -81,6 +152,13 @@ def insert_document(conn, content: str, embedding: List[float]) -> bool:
         return True
     except Exception as e:
         print(f"Error inserting document: {e}")
+        if is_pgvector_dimension_error(e):
+            print(
+                "Hint: the documents table uses an HNSW index, and the existing "
+                "index/data dimensions do not match the current embedding model. "
+                "Drop the index, clear/retype the table for the current dimensions, "
+                "recreate the index, then re-ingest."
+            )
         conn.rollback()
         return False
 
@@ -120,6 +198,13 @@ def process_pdfs(folder_path: Path) -> None:
             errors += 1
             continue
 
+        try:
+            validate_embedding_dimensions(conn, embedding)
+        except EmbeddingDimensionMismatch as e:
+            print(f"Error: {e}")
+            errors += 1
+            break
+
         # Insert into database
         if insert_document(conn, text, embedding):
             processed += 1
@@ -133,11 +218,9 @@ def process_pdfs(folder_path: Path) -> None:
     print(f"Errors: {errors}")
 
 def main():
-    parser = argparse.ArgumentParser(description="Ingest PDF files into RAG database")
-    parser.add_argument("folder", type=str, help="Path to folder containing PDF files")
-    args = parser.parse_args()
+    
 
-    folder_path = Path(args.folder)
+    folder_path = Path("./")
     if not folder_path.exists() or not folder_path.is_dir():
         print(f"Error: {folder_path} is not a valid directory")
         sys.exit(1)

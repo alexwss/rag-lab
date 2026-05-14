@@ -1,0 +1,28 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug rag-service-app",
+      "type": "python",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": [
+        "main:app",
+        "--reload",
+        "--port",
+        "8000"
+      ],
+      "cwd": "${workspaceFolder}/rag-service-app",
+      "env": {
+        "EMBEDDING_BASE_URL": "http://localhost:1234/v1",
+        "EMBEDDING_API_KEY": "lm-studio",
+        "EMBEDDING_MODEL": "text-embedding-nomic-embed-text-v1.5",
+        "CHAT_BASE_URL": "http://localhost:1234/v1",
+        "CHAT_API_KEY": "lm-studio",
+        "CHAT_MODEL": "llama-3.2-1b-instruct"
+      },
+      "justMyCode": true,
+      "console": "integratedTerminal"
+    }
+  ]
+}
